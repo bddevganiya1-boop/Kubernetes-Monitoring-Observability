@@ -140,6 +140,66 @@ discovers the new one through the ServiceMonitor, and the dashboard shows
 the dip and recovery. That loop — failure, detection, recovery, visibility
 — is the whole point of the project.
 
+
+## Troubleshooting flow: where it broke, the command, the fix
+
+### Problem 1: Prometheus showed no targets for my app
+**Symptom:** Prometheus → Status → Targets had no `backend` target. No error anywhere — silent failure.
+**Debug commands:**
+```bash
+kubectl get servicemonitor -n app
+kubectl get svc -n app --show-labels
+kubectl get endpoints -n app backend-service
+kubectl describe servicemonitor -n app backend-service-monitor
+```
+**Root cause:** The ServiceMonitor `selector.matchLabels` did not match the labels on the Service, so Prometheus Operator ignored it.
+**Fix:** Aligned the Service labels with the ServiceMonitor selector (and named the service port so the endpoint matches), then re-applied:
+```bash
+kubectl apply -f manifests/monitoring/
+```
+**Verify:** Prometheus → Targets shows `serviceMonitor/app/backend-service-monitor/0` as **UP (1/1)**.
+
+### Problem 2: Grafana dashboard never appeared
+**Symptom:** Dashboard ConfigMap existed, but Grafana showed no dashboard.
+**Debug commands:**
+```bash
+kubectl get configmap -n monitoring --show-labels | grep dashboard
+kubectl logs -n monitoring -l app.kubernetes.io/name=grafana -c grafana-sc-dashboard --tail=50
+```
+**Root cause:** The ConfigMap was missing the label the Grafana sidecar watches for.
+**Fix:** Labelled the dashboard ConfigMap `grafana_dashboard: "1"` so the sidecar auto-provisions it — no manual import, survives reinstalls.
+**Verify:** Dashboard appears in Grafana automatically after apply; sidecar logs show it loaded.
+
+### Problem 3: Nothing reachable from my laptop
+**Symptom:** Pods were Running, but localhost URLs for Grafana/Prometheus/app did not open.
+**Debug commands:**
+```bash
+kubectl get svc -A | grep NodePort
+docker ps --format '{{.Names}} {{.Ports}}'
+```
+**Root cause:** Kind nodes are Docker containers; NodePorts stay inside unless the cluster config maps them out at creation time.
+**Fix:** Declared `extraPortMappings` in `kind/kind-cluster-config.yaml` for Grafana (30000), Prometheus (30090), Alertmanager (30093) and the app (30080/30081), then recreated the cluster — port mappings cannot be added later.
+**Verify:** All URLs open on localhost; `make all` rebuilds the whole setup from scratch.
+
+### Problem 4: Alerts never fired
+**Symptom:** Rules existed, but BackendHighErrorRate / BackendHighLatency stayed inactive.
+**Debug commands:**
+```bash
+kubectl get prometheusrule -n app --show-labels
+curl -i http://localhost:30080/api/error
+curl -i http://localhost:30080/api/slow
+```
+**Root cause:** An alert needs a loaded rule (label must match the operator rule selector), traffic crossing the threshold, and time (P95 > 500ms sustained over a minute).
+**Fix:** Matched the PrometheusRule labels to the operator selector and used the load generator plus `/api/error` and `/api/slow` endpoints to create real failing traffic on demand.
+**Verify:** Alerts move Pending → Firing in Prometheus/Alertmanager during the test traffic.
+
+### Break test: delete a pod on purpose
+```bash
+kubectl get pods -n app
+kubectl delete pod -n app <backend-pod-name>
+kubectl get pods -n app -w
+```
+Kubernetes reschedules the pod, Prometheus marks the old target down and discovers the new one through the ServiceMonitor, and Grafana shows the dip and recovery. Failure → detection → recovery → visibility: that loop is the point of this project.
 ## Key metrics (PromQL)
 
 | Question | Query |
@@ -182,3 +242,4 @@ make down
 ## License
 
 MIT
+
